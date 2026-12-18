@@ -1,3 +1,4 @@
+import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
@@ -310,6 +311,7 @@ import {
 } from "./vercel-connect.js";
 import {
   canonicalToolArguments,
+  hashToolValue,
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
   signToolArguments,
@@ -461,6 +463,9 @@ export function isModelVisibleTool(tool: ToolGatewayDescriptor): boolean {
 }
 
 export interface ToolGatewayDescriptor extends AgentToolDescriptor {
+  versionHash?: string;
+  schemaHash?: string | null;
+  operationDescription?: string;
   providerType: ToolGatewayProviderType;
   risk: "read" | "write" | "destructive";
   applicationId?: string | null;
@@ -598,19 +603,20 @@ export interface RunToolBinding {
 
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
 
-interface ExecuteGatewayToolInput {
-  runTarget?: RunToolBinding & { catalogEntryId: string };
+type ExecuteGatewayToolInput = (
+  | { runTarget: RunToolBinding & { ref: string }; tool?: string }
+  | { runTarget?: never; tool: string }
+) & {
   signal?: AbortSignal;
   sessionToken: string;
   gatewayId?: string | null;
   gatewayPublicId?: string | null;
-  tool: string;
   parameters?: unknown;
   timeoutMs?: number;
   approvedActionRequestId?: string | null;
   idempotencyKey?: string | null;
   callerHeaders?: Record<string, string | string[] | undefined>;
-}
+};
 
 interface ExecuteTestCallInput {
   signal?: AbortSignal;
@@ -2342,7 +2348,7 @@ export function createToolGatewayService(
         );
       });
       const tools = await measureRunPhase("connectors.discovery.connections.descriptors", () => {
-        const built = buildConnectedCatalogDescriptors(eligibleRows);
+        const built = buildConnectedCatalogDescriptors(eligibleRows, Boolean(runCandidates));
         return scope?.preserveToolNames
           ? built.filter((tool) => tool.connectionId && scope.connectionIds.has(tool.connectionId))
           : built;
@@ -2367,7 +2373,7 @@ export function createToolGatewayService(
     catalogEntry: typeof toolCatalogEntries.$inferSelect;
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
-  }>): ToolGatewayDescriptor[] {
+  }>, includeHashes = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
       exposable: boolean;
@@ -2463,6 +2469,7 @@ export function createToolGatewayService(
         };
         return {
           name: gatewayToolName,
+          ...(includeHashes && { versionHash: catalogEntry.versionHash, schemaHash: catalogEntry.schemaHash }),
           displayName: currentDefinition?.title ?? googleWorkspaceCatalogToolTitle(connection.config.sourceTemplateKey, catalogEntry.toolName, catalogEntry.title) ?? catalogEntry.toolName,
           description:
             gmailArchiveToolDescription(
@@ -4336,10 +4343,10 @@ export function createToolGatewayService(
 
   async function resolveRunCandidates(
     session: ToolGatewaySession, binding: RunToolBinding, catalogEntryIds: readonly string[],
-    purpose: "discovery" | "invocation", signal?: AbortSignal,
+    purpose: "discovery" | "invocation", signal?: AbortSignal, verifiedMode?: string,
   ) {
     signal?.throwIfAborted();
-    const mode = await verifyRunToolBinding(session, binding);
+    const mode = verifiedMode ?? await verifyRunToolBinding(session, binding);
     if (catalogEntryIds.length > 20 || catalogEntryIds.some(id => !uuidPattern.test(id))) {
       throw new ToolGatewayHttpError(400, "Invalid tool candidate batch", "run_tool_candidates_invalid");
     }
@@ -4361,6 +4368,31 @@ export function createToolGatewayService(
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
     if (purpose === "invocation") return visible;
     return buildToolsForContext(session, signal, new Set(visible.map(t => t.name)), visible, true);
+  }
+
+  function referenceCodec(session: ToolGatewaySession) {
+    return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
+  }
+
+  async function verifyRunTool(
+    session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
+  ) {
+    const mode = await verifyRunToolBinding(session, target);
+    const reference = readRunToolReference(referenceCodec(session), target.ref);
+    if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
+    const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, mode);
+    if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+    if (operationDigest(tool) !== reference.digest) {
+      if (call) {
+        const parameters = await governedToolArguments(session, tool, call.parameters ?? {});
+        const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
+        if (!decision.allowed && decision.decision !== "require_approval") {
+          throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+        }
+      }
+      throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
+    }
+    return { tool, digest: reference.digest };
   }
 
   async function buildToolsForContext(
@@ -4404,6 +4436,7 @@ export function createToolGatewayService(
           decision.decision === "require_approval"
             ? {
                 ...tool,
+                ...(connectionsOnly && { operationDescription: tool.description }),
                 description: [
                   tool.description?.trim(),
                   TOOL_APPROVAL_DESCRIPTION_SUFFIX,
@@ -7658,6 +7691,7 @@ export function createToolGatewayService(
       catalogEntryKind: row.entry.entryKind,
       catalogVersionHash: row.entry.versionHash,
       catalogSchemaHash: row.entry.schemaHash ?? null,
+      projectedSchemaHash: hashToolValue(tool.parametersSchema),
       upstreamToolName: row.entry.toolName,
       providerType: tool.providerType,
       gatewayToolName: tool.name,
@@ -12218,6 +12252,7 @@ export function createToolGatewayService(
   }
 
   async function replayMatchingAgentAction(input: {
+    runDigest?: string;
     session: ToolGatewaySession;
     toolName: string;
     argumentsHash: string;
@@ -12226,6 +12261,9 @@ export function createToolGatewayService(
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
+    if (input.runDigest && invocation.policyExplanation?.runOperationDigest !== input.runDigest) {
+      throw new ToolGatewayHttpError(409, "This action changed since the previous request", "tool_definition_changed");
+    }
     if (actionRequest.status === "failed") {
       throw new ToolGatewayHttpError(409,
         "The provider is waiting for authorization or approval. Continue the existing execution; do not repeat the original call.",
@@ -13002,7 +13040,22 @@ export function createToolGatewayService(
         details: { decision: "allow", reasonCode: "discovery_filtered", visibleToolCount: tools.length,
           candidateToolCount: input.catalogEntryIds.length },
       });
-      return tools;
+      if (!tools.length) return [];
+      const codec = referenceCodec(session);
+      return tools.map(tool => {
+        const { versionHash: _version, schemaHash: _schema, operationDescription: _description, ...descriptor } = tool;
+        return { ...descriptor, ref: runToolReference(codec, tool) };
+      });
+    },
+
+    async readRunToolSchema(input: RunToolBinding & {
+      sessionToken: string; ref: string; schemaOffset: number; maxCharacters?: number; signal?: AbortSignal;
+    }) {
+      const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
+      const { tool } = await verifyRunTool(session, input, input.signal);
+      const chunk = schemaChunk(tool, input.schemaOffset, input.maxCharacters ?? 64 * 1024);
+      if (!chunk) throw new ToolGatewayHttpError(400, "Invalid schema chunk", "run_tool_schema_range_invalid");
+      return chunk;
     },
 
     async listToolsForSession(
@@ -14247,15 +14300,28 @@ export function createToolGatewayService(
               : origin.responsibleUserId;
         }
       }
-      const verifiedTool = input.runTarget
-        ? (await resolveRunCandidates(session, input.runTarget, [input.runTarget.catalogEntryId], "invocation", input.signal))[0]
-        : undefined;
-      if (input.runTarget && (!verifiedTool || verifiedTool.name !== input.tool)) {
-        throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
-      }
-      let tool = await findToolForSession(session, input.tool, verifiedTool);
-      if (verifiedTool && (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId)) {
-        throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+      let tool: ToolGatewayDescriptor;
+      let runDigest: string | undefined;
+      if (input.runTarget) {
+        try {
+          const { tool: verifiedTool, digest } = await verifyRunTool(session, input.runTarget, input.signal, input);
+          runDigest = digest;
+          if (input.tool !== undefined && verifiedTool.name !== input.tool) {
+            throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+          }
+          tool = await findToolForSession(session, verifiedTool.name, verifiedTool);
+          if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
+            throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+          }
+        } catch (error) {
+          if (error instanceof ToolGatewayHttpError) await writeAudit({
+            session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
+            action: "tool_gateway.call_denied", details: { decision: "deny", reasonCode: error.reasonCode },
+          });
+          throw error;
+        }
+      } else {
+        tool = await findToolForSession(session, input.tool);
       }
       if (tool.providerType === "paperclip_slack_chat") {
         const definition = SLACK_TOOLS.find(t => t.name === tool.upstreamToolName);
@@ -14437,6 +14503,7 @@ export function createToolGatewayService(
 
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
+          runDigest,
           session,
           toolName: tool.name,
           argumentsHash: toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
@@ -14553,7 +14620,7 @@ export function createToolGatewayService(
             "action_scope_mismatch",
           );
         }
-        if (storedInvocation.toolName !== tool.name) {
+        if (storedInvocation.toolName !== tool.name || (runDigest && storedInvocation.policyExplanation?.runOperationDigest !== runDigest)) {
           throw new ToolGatewayHttpError(
             409,
             "Approved action request is for a different tool",
@@ -14862,6 +14929,9 @@ export function createToolGatewayService(
             runReadRequestHash: toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret),
           };
         }
+        if (runDigest) {
+          accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest };
+        }
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -14898,7 +14968,7 @@ export function createToolGatewayService(
           const hash = toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret);
           if (prior.agentId !== session.agentId || prior.runId !== session.runId || prior.issueId !== session.issueId ||
               prior.connectionId !== tool.connectionId || prior.catalogEntryId !== tool.catalogEntryId ||
-              prior.toolName !== tool.name || priorHash !== hash) {
+              prior.policyExplanation?.runOperationDigest !== runDigest || prior.toolName !== tool.name || priorHash !== hash) {
             throw new ToolGatewayHttpError(409, "Idempotency key belongs to another request", "run_tool_idempotency_conflict");
           }
         }
